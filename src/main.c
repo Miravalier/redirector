@@ -20,10 +20,11 @@
 #define SOCKET_TYPE_OUTBOUND 2
 
 typedef struct socket_ctx_t {
-    int                  fd;
-    int                  type;
     struct socket_ctx_t *next;
     struct socket_ctx_t *prev;
+    int                  fd;
+    int                  type;
+    bool                 closing;
 } socket_ctx_t;
 
 typedef struct listen_ctx_t {
@@ -41,6 +42,7 @@ typedef struct connected_ctx_t {
 
 typedef struct ctx_list_t {
     socket_ctx_t *head;
+    socket_ctx_t *free_queue_head;
 } ctx_list_t;
 
 bool running = true;
@@ -49,6 +51,7 @@ static void        print_error(const char *msg);
 static ctx_list_t *ctx_list_new(void);
 static void        ctx_list_free(ctx_list_t *ctx_list);
 static void       *ctx_new(ctx_list_t *ctx_list, int type, int fd);
+static void        ctx_queue_free(ctx_list_t *ctx_list, socket_ctx_t *ctx);
 static void        ctx_free(ctx_list_t *ctx_list, socket_ctx_t *ctx);
 static bool        start_tcp_listener(int epoll_fd, ctx_list_t *ctx_list, uint16_t port);
 static void        stop_signal_handler(int signum);
@@ -65,6 +68,7 @@ static ctx_list_t *ctx_list_new(void)
 {
     ctx_list_t *ctx_list = malloc(sizeof(ctx_list_t));
     ctx_list->head = NULL;
+    ctx_list->free_queue_head = NULL;
     return ctx_list;
 }
 
@@ -93,7 +97,7 @@ static void *ctx_new(ctx_list_t *ctx_list, int type, int fd)
     return ctx;
 }
 
-static void ctx_free(ctx_list_t *ctx_list, socket_ctx_t *ctx)
+static void ctx_unlink(ctx_list_t *ctx_list, socket_ctx_t *ctx)
 {
     if (ctx_list->head == ctx) {
         ctx_list->head = ctx->next;
@@ -104,7 +108,27 @@ static void ctx_free(ctx_list_t *ctx_list, socket_ctx_t *ctx)
     if (ctx->next != NULL) {
         ctx->next->prev = ctx->prev;
     }
+}
 
+static void ctx_queue_free(ctx_list_t *ctx_list, socket_ctx_t *ctx)
+{
+    if (ctx->closing) {
+        return;
+    }
+    ctx->closing = true;
+
+    ctx_unlink(ctx_list, ctx);
+    close(ctx->fd);
+
+    // Free queue is singly linked
+    ctx->prev = NULL;
+    ctx->next = ctx_list->free_queue_head;
+    ctx_list->free_queue_head = ctx;
+}
+
+static void ctx_free(ctx_list_t *ctx_list, socket_ctx_t *ctx)
+{
+    ctx_unlink(ctx_list, ctx);
     close(ctx->fd);
     free(ctx);
 }
@@ -159,6 +183,10 @@ static bool start_tcp_listener(int epoll_fd, ctx_list_t *ctx_list, uint16_t port
 
 static void handle_socket_close(int epoll_fd, ctx_list_t *ctx_list, socket_ctx_t *ctx)
 {
+    if (ctx->closing) {
+        return;
+    }
+
     connected_ctx_t *connected_ctx = (connected_ctx_t *)ctx;
     connected_ctx_t *partner_ctx = connected_ctx->partner;
 
@@ -168,12 +196,16 @@ static void handle_socket_close(int epoll_fd, ctx_list_t *ctx_list, socket_ctx_t
 
     shutdown(connected_ctx->socket_ctx.fd, SHUT_RDWR);
     shutdown(partner_ctx->socket_ctx.fd, SHUT_RDWR);
-    ctx_free(ctx_list, (socket_ctx_t *)connected_ctx);
-    ctx_free(ctx_list, (socket_ctx_t *)partner_ctx);
+    ctx_queue_free(ctx_list, (socket_ctx_t *)connected_ctx);
+    ctx_queue_free(ctx_list, (socket_ctx_t *)partner_ctx);
 }
 
 static void handle_socket_read(int epoll_fd, ctx_list_t *ctx_list, socket_ctx_t *ctx)
 {
+    if (ctx->closing) {
+        return;
+    }
+
     connected_ctx_t *connected_ctx = (connected_ctx_t *)ctx;
     connected_ctx_t *partner_ctx = connected_ctx->partner;
     bool             write_pending = partner_ctx->buffer_count > 0;
@@ -210,6 +242,10 @@ static void handle_socket_read(int epoll_fd, ctx_list_t *ctx_list, socket_ctx_t 
 
 static void handle_socket_write(int epoll_fd, ctx_list_t *ctx_list, socket_ctx_t *ctx)
 {
+    if (ctx->closing) {
+        return;
+    }
+
     connected_ctx_t *connected_ctx = (connected_ctx_t *)ctx;
     connected_ctx_t *partner_ctx = connected_ctx->partner;
     bool             write_pending = connected_ctx->buffer_count > 0;
@@ -399,6 +435,12 @@ int main(int argc, char **argv)
             } else if (event->events & EPOLLOUT) {
                 handle_socket_write(epoll_fd, ctx_list, ctx);
             }
+        }
+
+        while (ctx_list->free_queue_head != NULL) {
+            socket_ctx_t *next = ctx_list->free_queue_head->next;
+            free(ctx_list->free_queue_head);
+            ctx_list->free_queue_head = next;
         }
     }
 
