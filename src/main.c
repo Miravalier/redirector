@@ -89,6 +89,7 @@ static void *ctx_new(ctx_list_t *ctx_list, int type, int fd)
     ctx->fd = fd;
     ctx->type = type;
     ctx->prev = NULL;
+    ctx->closing = false;
     if (ctx_list->head != NULL) {
         ctx_list->head->prev = ctx;
     }
