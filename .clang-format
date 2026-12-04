@@ -1,0 +1,14 @@
+BasedOnStyle: LLVM
+IndentWidth: 4
+SeparateDefinitionBlocks: Always
+AlignConsecutiveMacros: true
+AlignConsecutiveDeclarations:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+BreakStringLiterals: true
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: Empty
+BraceWrapping:
+    AfterFunction: true
+BreakBeforeBraces: Custom
